@@ -1,0 +1,2 @@
+# stockly
+stock market analyzer

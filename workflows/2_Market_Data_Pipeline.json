@@ -1,0 +1,188 @@
+{
+    "name": "Pipeline 2: Market Data",
+    "nodes": [
+        {
+            "name": "Schedule",
+            "type": "n8n-nodes-base.scheduleTrigger",
+            "typeVersion": 1.1,
+            "position": [
+                250,
+                300
+            ],
+            "parameters": {
+                "rule": {
+                    "interval": [
+                        {
+                            "field": "minutes",
+                            "minutesInterval": 5
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "name": "Get All Tickers",
+            "type": "n8n-nodes-base.postgres",
+            "typeVersion": 2.1,
+            "position": [
+                450,
+                300
+            ],
+            "parameters": {
+                "operation": "executeQuery",
+                "query": "SELECT ticker FROM tracked_tickers;"
+            }
+        },
+        {
+            "name": "Loop Tickers",
+            "type": "n8n-nodes-base.splitInBatches",
+            "typeVersion": 1,
+            "position": [
+                650,
+                300
+            ],
+            "parameters": {
+                "batchSize": 1,
+                "options": {}
+            }
+        },
+        {
+            "name": "Fetch Latest Bar",
+            "type": "n8n-nodes-base.httpRequest",
+            "typeVersion": 4.1,
+            "position": [
+                850,
+                300
+            ],
+            "parameters": {
+                "url": "={{ 'https://data.alpaca.markets/v2/stocks/' + $json.ticker + '/bars/latest?feed=iex' }}",
+                "authentication": "none",
+                "sendHeaders": true,
+                "headerParameters": {
+                    "parameters": [
+                        {
+                            "name": "APCA-API-KEY-ID",
+                            "value": "YOUR_ALPACA_API_KEY_IDJFQJTK"
+                        },
+                        {
+                            "name": "APCA-API-SECRET-KEY",
+                            "value": "YOUR_APCA_API_SECRET_KEY"
+                        }
+                    ]
+                },
+                "options": {}
+            }
+        },
+        {
+            "name": "Parse Market Data",
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 1,
+            "position": [
+                1050,
+                300
+            ],
+            "parameters": {
+                "jsCode": "const results = [];\nfor (const item of $input.all()) {\n    try {\n        const bar    = item.json.bar || {};\n        const symbol = item.json.symbol || 'UNKNOWN';\n        const close  = bar.c ?? null;\n        const open_  = bar.o ?? null;\n        const volume = bar.v ?? null;\n        const momentum = (close !== null && open_ !== null)\n                         ? parseFloat((close - open_).toFixed(4)) : null;\n        results.push({ json: { ticker: symbol, price: close, volume, momentum } });\n    } catch(e) { console.error('Parse error', e.message); }\n}\nreturn results;"
+            }
+        },
+        {
+            "name": "Upsert Market Data",
+            "type": "n8n-nodes-base.postgres",
+            "typeVersion": 2.1,
+            "position": [
+                1250,
+                300
+            ],
+            "parameters": {
+                "operation": "upsert",
+                "schema": {
+                    "__rl": true,
+                    "mode": "list",
+                    "value": "public"
+                },
+                "table": {
+                    "__rl": true,
+                    "mode": "list",
+                    "value": "market_data"
+                },
+                "columns": "ticker,price,volume,momentum",
+                "additionalFields": {
+                    "updateKey": "ticker"
+                },
+                "options": {}
+            }
+        }
+    ],
+    "connections": {
+        "Schedule": {
+            "main": [
+                [
+                    {
+                        "node": "Get All Tickers",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Get All Tickers": {
+            "main": [
+                [
+                    {
+                        "node": "Loop Tickers",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Loop Tickers": {
+            "main": [
+                [
+                    {
+                        "node": "Fetch Latest Bar",
+                        "type": "main",
+                        "index": 0
+                    }
+                ],
+                []
+            ]
+        },
+        "Fetch Latest Bar": {
+            "main": [
+                [
+                    {
+                        "node": "Parse Market Data",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Parse Market Data": {
+            "main": [
+                [
+                    {
+                        "node": "Upsert Market Data",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Upsert Market Data": {
+            "main": [
+                [
+                    {
+                        "node": "Loop Tickers",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        }
+    },
+    "settings": {
+        "executionOrder": "v1"
+    }
+}

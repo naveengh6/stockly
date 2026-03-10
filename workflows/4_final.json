@@ -1,0 +1,264 @@
+{
+    "name": "Pipeline 4: Tracked Tickers Sentiment",
+    "nodes": [
+        {
+            "parameters": {
+                "rule": {
+                    "interval": [
+                        {
+                            "field": "minutes",
+                            "minutesInterval": 5
+                        }
+                    ]
+                }
+            },
+            "name": "Schedule",
+            "type": "n8n-nodes-base.scheduleTrigger",
+            "typeVersion": 1.1,
+            "position": [
+                250,
+                300
+            ],
+            "id": "9c2508d7-436b-4a9f-8ecb-89f87cf3e6fe"
+        },
+        {
+            "parameters": {
+                "operation": "executeQuery",
+                "query": "SELECT ticker, added_by AS user_email FROM tracked_tickers;"
+            },
+            "name": "Get Tracked Tickers",
+            "type": "n8n-nodes-base.postgres",
+            "typeVersion": 2.1,
+            "position": [
+                450,
+                300
+            ],
+            "id": "12d899ae-54d0-4e95-a569-1acbae126672"
+        },
+        {
+            "parameters": {
+                "url": "={{ 'https://finnhub.io/api/v1/company-news?symbol=' + $json.ticker + '&from=' + $today.minus({days: 3}).toFormat('yyyy-MM-dd') + '&to=' + $today.toFormat('yyyy-MM-dd') }}",
+                "authentication": "none",
+                "sendQuery": true,
+                "queryParameters": {
+                    "parameters": [
+                        {
+                            "name": "token",
+                            "value": "YOUR_FINNHUB_API_KEY"
+                        }
+                    ]
+                },
+                "options": {}
+            },
+            "name": "Fetch News",
+            "type": "n8n-nodes-base.httpRequest",
+            "typeVersion": 4.1,
+            "position": [
+                650,
+                300
+            ],
+            "id": "d8e45cc9-c017-4ffb-bf16-60e458fa9661"
+        },
+        {
+            "parameters": {
+                "batchSize": 1,
+                "options": {}
+            },
+            "name": "SplitArticles",
+            "type": "n8n-nodes-base.splitInBatches",
+            "typeVersion": 1,
+            "position": [
+                1050,
+                300
+            ],
+            "id": "6cb0da4a-fd08-4ebc-b77c-1a9e03e0f427"
+        },
+        {
+            "parameters": {
+                "promptType": "define",
+                "text": "={{$json.headline}} - {{$json.summary}}\n\nEvaluate the financial impact of this news on the ticker {{$json.related}} and predict GROW or LOSE.\nYou MUST respond with ONLY a valid JSON object matching exactly this format:\n{\n  \"ticker\": \"{{$json.related}}\",\n  \"prediction\": \"GROW or LOSE\",\n  \"confidence\": 0.8,\n  \"reasoning\": \"Brief explanation\"\n}"
+            },
+            "name": "AI Agent",
+            "type": "@n8n/n8n-nodes-langchain.agent",
+            "typeVersion": 1,
+            "position": [
+                1250,
+                300
+            ],
+            "id": "88c7d50d-0f16-4b04-9faf-c546b1dfd7bd"
+        },
+        {
+            "parameters": {
+                "model": "qwen2.5:7b",
+                "options": {
+                    "temperature": 0.1
+                }
+            },
+            "name": "Ollama Model",
+            "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+            "typeVersion": 1,
+            "position": [
+                1250,
+                500
+            ],
+            "id": "f5fabd9b-c298-498e-9a35-c1aedb296cde"
+        },
+        {
+            "parameters": {
+                "jsCode": "const results = [];\nfor (const item of $input.all()) {\n    try {\n        let payload = item.json.output || item.json.text || item.json.content;\n        let parsed = null;\n        if (typeof payload === 'string') {\n            let text = payload;\n            const match = text.match(/\\{[\\s\\S]*\\}/);\n            if (match) text = match[0];\n            parsed = JSON.parse(text);\n        } else if (typeof payload === 'object') {\n            parsed = payload;\n        }\n        \n        // user_email is passed from Limit & Flatten through AI Agent (which keeps input fields)\n        let actualTicker = item.json.related || (parsed && parsed.ticker ? String(parsed.ticker) : 'UNKNOWN');\n        let userEmail    = item.json.user_email || null;\n        let prediction   = parsed && parsed.prediction ? String(parsed.prediction) : 'UNKNOWN';\n        let confidence   = parsed && typeof parsed.confidence === 'number' ? parsed.confidence : 0;\n        let reasoning    = parsed && parsed.reasoning ? String(parsed.reasoning) : JSON.stringify(payload);\n        \n        results.push({ json: {\n            ticker: actualTicker,\n            user_email: userEmail,\n            prediction: prediction,\n            confidence: confidence,\n            reasoning: reasoning\n        }});\n    } catch (e) {\n        console.error('Failed to parse AI output:', item.json);\n    }\n}\nreturn results;"
+            },
+            "name": "Parse JSON",
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 1,
+            "position": [
+                1450,
+                300
+            ],
+            "id": "fcc780dd-a960-4691-8271-7d45370f925d"
+        },
+        {
+            "parameters": {
+                "operation": "insert",
+                "schema": {
+                    "__rl": true,
+                    "mode": "list",
+                    "value": "public"
+                },
+                "table": {
+                    "__rl": true,
+                    "mode": "list",
+                    "value": "stock_sentiment"
+                },
+                "columns": "ticker,user_email,prediction,confidence,reasoning",
+                "options": {}
+            },
+            "name": "Postgres Insert",
+            "type": "n8n-nodes-base.postgres",
+            "typeVersion": 2.1,
+            "position": [
+                1650,
+                300
+            ],
+            "id": "ebc14d8b-f97e-423f-ab59-cdfcab54a2bf"
+        },
+        {
+            "parameters": {
+                "jsCode": "const results = [];\nconst tickerCounts = {};\nfor (let i = 0; i < $input.all().length; i++) {\n    const item = $input.all()[i];\n    \n    // In n8n v1, using $items(\"Get Tracked Tickers\", 0) works if we know the run index.\n    // If not, we can just fetch it from pairedItem if HTTP node kept it. To be super robust since it's 1 HTTP call per ticker:\n    let user_email = 'UNKNOWN';\n    try {\n        const matchingInput = $('Get Tracked Tickers').itemMatching(item.runIndex);\n        if (matchingInput && matchingInput.json && matchingInput.json.user_email) {\n            user_email = matchingInput.json.user_email;\n        }\n    } catch(e) {\n        try {\n            // fallback\n            user_email = $items(\"Get Tracked Tickers\", 0)[i].json.user_email;\n        } catch(e2) {}\n    }\n\n    let articles = [];\n    if (Array.isArray(item.json)) {\n        articles = item.json;\n    } else if (typeof item.json === 'object') {\n        articles = Object.values(item.json).filter(a => a && a.headline);\n    }\n    \n    if (item.json.headline) articles = [item.json];\n    \n    for (const article of articles) {\n        const ticker = article.related || 'UNKNOWN';\n        if (!tickerCounts[ticker]) tickerCounts[ticker] = 0;\n        if (tickerCounts[ticker] < 10) {\n            // Attach user_email to the article json\n            results.push({ json: { ...article, user_email: user_email } });\n            tickerCounts[ticker]++;\n        }\n    }\n}\nreturn results;"
+            },
+            "name": "Limit & Flatten",
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 1,
+            "position": [
+                800,
+                300
+            ],
+            "id": "code-limit-flatten-12345"
+        }
+    ],
+    "connections": {
+        "Schedule": {
+            "main": [
+                [
+                    {
+                        "node": "Get Tracked Tickers",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Get Tracked Tickers": {
+            "main": [
+                [
+                    {
+                        "node": "Fetch News",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Fetch News": {
+            "main": [
+                [
+                    {
+                        "node": "Limit & Flatten",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "SplitArticles": {
+            "main": [
+                [
+                    {
+                        "node": "AI Agent",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "AI Agent": {
+            "main": [
+                [
+                    {
+                        "node": "Parse JSON",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Parse JSON": {
+            "main": [
+                [
+                    {
+                        "node": "Postgres Insert",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Postgres Insert": {
+            "main": [
+                [
+                    {
+                        "node": "SplitArticles",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Ollama Model": {
+            "ai_languageModel": [
+                [
+                    {
+                        "node": "AI Agent",
+                        "type": "ai_languageModel",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Limit & Flatten": {
+            "main": [
+                [
+                    {
+                        "node": "SplitArticles",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        }
+    },
+    "settings": {
+        "executionOrder": "v1",
+        "callerPolicy": "workflowsFromSameOwner",
+        "availableInMCP": false
+    }
+}

@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+psycopg2-binary
+sqlalchemy
+pydantic
+google-auth
+python-dotenv
+asyncpg
+requests

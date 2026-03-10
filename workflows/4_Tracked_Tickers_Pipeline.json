@@ -1,0 +1,277 @@
+{
+    "name": "Pipeline 4: Tracked Tickers Sentiment",
+    "nodes": [
+        {
+            "name": "Schedule",
+            "type": "n8n-nodes-base.scheduleTrigger",
+            "typeVersion": 1.1,
+            "position": [
+                250,
+                300
+            ],
+            "parameters": {
+                "rule": {
+                    "interval": [
+                        {
+                            "field": "hours",
+                            "hoursInterval": 1
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "name": "Get Tracked Tickers",
+            "type": "n8n-nodes-base.postgres",
+            "typeVersion": 2.1,
+            "position": [
+                450,
+                300
+            ],
+            "parameters": {
+                "operation": "executeQuery",
+                "query": "SELECT ticker FROM tracked_tickers;"
+            }
+        },
+        {
+            "name": "Loop Tickers",
+            "type": "n8n-nodes-base.splitInBatches",
+            "typeVersion": 1,
+            "position": [
+                650,
+                300
+            ],
+            "parameters": {
+                "batchSize": 1,
+                "options": {}
+            }
+        },
+        {
+            "name": "Fetch News",
+            "type": "n8n-nodes-base.httpRequest",
+            "typeVersion": 4.1,
+            "position": [
+                850,
+                300
+            ],
+            "parameters": {
+                "url": "={{ 'https://finnhub.io/api/v1/company-news?symbol=' + $json.ticker + '&from=' + $today.minus({days: 3}).toFormat('yyyy-MM-dd') + '&to=' + $today.toFormat('yyyy-MM-dd') }}",
+                "authentication": "none",
+                "sendQuery": true,
+                "queryParameters": {
+                    "parameters": [
+                        {
+                            "name": "token",
+                            "value": "YOUR_FINNHUB_API_KEY"
+                        }
+                    ]
+                },
+                "options": {}
+            }
+        },
+        {
+            "name": "Limit Articles",
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 1,
+            "position": [
+                1050,
+                300
+            ],
+            "parameters": {
+                "jsCode": "return $input.all().slice(0, 10).map(item => ({ json: item.json }));"
+            }
+        },
+        {
+            "name": "Analyze Sentiment",
+            "type": "@n8n/n8n-nodes-langchain.chainLlm",
+            "typeVersion": 1.5,
+            "position": [
+                1250,
+                300
+            ],
+            "parameters": {
+                "promptType": "define",
+                "text": "={{$json.headline}} - {{$json.summary}}\n\nEvaluate the financial impact of this news on the ticker {{$json.related}} and predict GROW or LOSE.\nYou MUST respond with ONLY a valid JSON object, no other text:\n{\n  \"ticker\": \"{{$json.related}}\",\n  \"prediction\": \"GROW or LOSE\",\n  \"confidence\": 0.8,\n  \"reasoning\": \"Brief explanation\"\n}"
+            }
+        },
+        {
+            "name": "Ollama Model",
+            "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+            "typeVersion": 1,
+            "position": [
+                1250,
+                500
+            ],
+            "parameters": {
+                "model": "qwen2.5:7b",
+                "options": {
+                    "temperature": 0.1
+                }
+            }
+        },
+        {
+            "name": "Parse JSON",
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 1,
+            "position": [
+                1450,
+                300
+            ],
+            "parameters": {
+                "jsCode": "const results = [];\nfor (const item of $input.all()) {\n    try {\n        // chainLlm returns text in item.json.text\n        let payload = item.json.text || item.json.output || item.json.content;\n        let parsed = null;\n        if (typeof payload === 'string') {\n            const match = payload.match(/\\{[\\s\\S]*\\}/);\n            parsed = match ? JSON.parse(match[0]) : null;\n        } else if (typeof payload === 'object') {\n            parsed = payload;\n        }\n        results.push({ json: {\n            ticker: (parsed && parsed.ticker) ? String(parsed.ticker) : 'UNKNOWN',\n            prediction: (parsed && parsed.prediction) ? String(parsed.prediction) : 'UNKNOWN',\n            confidence: (parsed && typeof parsed.confidence === 'number') ? parsed.confidence : 0,\n            reasoning: (parsed && parsed.reasoning) ? String(parsed.reasoning) : JSON.stringify(payload)\n        }});\n    } catch (e) {\n        console.error('Parse error:', e.message);\n    }\n}\nreturn results;"
+            }
+        },
+        {
+            "name": "Aggregate Ticker Sentiment",
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 1,
+            "position": [
+                1650,
+                300
+            ],
+            "parameters": {
+                "jsCode": "const items = $input.all();\nif (items.length === 0) return [];\n\nconst ticker = items.find(i => i.json.ticker && i.json.ticker !== 'UNKNOWN')?.json.ticker || 'UNKNOWN';\nlet growCount = 0, loseCount = 0, totalConfidence = 0;\nconst reasonings = [];\n\nfor (const item of items) {\n    const pred = (item.json.prediction || '').toUpperCase();\n    if (pred.includes('GROW')) growCount++;\n    else if (pred.includes('LOSE')) loseCount++;\n    totalConfidence += typeof item.json.confidence === 'number' ? item.json.confidence : 0;\n    if (item.json.reasoning) reasonings.push(item.json.reasoning);\n}\n\nconst finalPrediction = growCount >= loseCount ? 'GROW' : 'LOSE';\nconst avgConfidence = parseFloat((totalConfidence / items.length).toFixed(3));\nconst combinedReasoning = `${items.length} articles: ${growCount} GROW, ${loseCount} LOSE. ` + reasonings.slice(0, 3).join(' | ');\n\nreturn [{ json: {\n    ticker,\n    prediction: finalPrediction,\n    confidence: avgConfidence,\n    reasoning: combinedReasoning.slice(0, 1000)\n}}];"
+            }
+        },
+        {
+            "name": "Postgres Insert",
+            "type": "n8n-nodes-base.postgres",
+            "typeVersion": 2.1,
+            "position": [
+                1850,
+                300
+            ],
+            "parameters": {
+                "operation": "insert",
+                "schema": {
+                    "__rl": true,
+                    "mode": "list",
+                    "value": "public"
+                },
+                "table": {
+                    "__rl": true,
+                    "mode": "list",
+                    "value": "stock_sentiment"
+                },
+                "columns": "ticker,prediction,confidence,reasoning",
+                "options": {}
+            }
+        }
+    ],
+    "connections": {
+        "Schedule": {
+            "main": [
+                [
+                    {
+                        "node": "Get Tracked Tickers",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Get Tracked Tickers": {
+            "main": [
+                [
+                    {
+                        "node": "Loop Tickers",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Loop Tickers": {
+            "main": [
+                [
+                    {
+                        "node": "Fetch News",
+                        "type": "main",
+                        "index": 0
+                    }
+                ],
+                []
+            ]
+        },
+        "Fetch News": {
+            "main": [
+                [
+                    {
+                        "node": "Limit Articles",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Limit Articles": {
+            "main": [
+                [
+                    {
+                        "node": "Analyze Sentiment",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Analyze Sentiment": {
+            "main": [
+                [
+                    {
+                        "node": "Parse JSON",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Parse JSON": {
+            "main": [
+                [
+                    {
+                        "node": "Aggregate Ticker Sentiment",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Aggregate Ticker Sentiment": {
+            "main": [
+                [
+                    {
+                        "node": "Postgres Insert",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Postgres Insert": {
+            "main": [
+                [
+                    {
+                        "node": "Loop Tickers",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Ollama Model": {
+            "ai_languageModel": [
+                [
+                    {
+                        "node": "Analyze Sentiment",
+                        "type": "ai_languageModel",
+                        "index": 0
+                    }
+                ]
+            ]
+        }
+    },
+    "settings": {
+        "executionOrder": "v1"
+    }
+}

@@ -1,0 +1,19 @@
+# Environments
+.env
+
+# n8n & Ollama Docker Volumes
+postgres_data/
+n8n_data/
+ollama_models/
+
+# macOS / OS Files
+.DS_Store
+Thumbs.db
+
+# Any local scripts
+*.pyc
+__pycache__/
+
+# Agent Brain
+.gemini/
+google-oauth-client-id.json

@@ -1,0 +1,45 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: stockly_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-stockly}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-stockly_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-stockly_db}
+    volumes:
+      - /docker/volume/postgressql-db/:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+
+  backend:
+    build: ./backend
+    container_name: stockly_backend
+    restart: always
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-stockly}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-stockly_pass}
+      - POSTGRES_DB=${POSTGRES_DB:-stockly_db}
+      - DB_HOST=postgres
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
+      - ALLOWED_EMAILS=${ALLOWED_EMAILS}
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+
+  frontend:
+    build: ./frontend
+    container_name: stockly_frontend
+    restart: always
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    environment:
+      - CHOKIDAR_USEPOLLING=true
+      - VITE_GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
+    depends_on:
+      - backend

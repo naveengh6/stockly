@@ -24,3 +24,13 @@ CREATE TABLE IF NOT EXISTS tracked_tickers (
     added_by VARCHAR(255) NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    email VARCHAR(255) UNIQUE NOT NULL,
+    name VARCHAR(255),
+    role VARCHAR(50) DEFAULT 'user', -- 'admin' or 'user'
+    status VARCHAR(50) DEFAULT 'pending', -- 'pending' or 'active'
+    group_name VARCHAR(255),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);

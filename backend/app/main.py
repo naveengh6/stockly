@@ -3,10 +3,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import text
 from app.database import get_db, engine, Base
-from app.models import TrackedTicker, MarketData, StockSentiment
+from app.models import TrackedTicker, MarketData, StockSentiment, User
 from app.schemas import TickerCreate, TickerResponse
-from app.auth import verify_google_token
+from app.auth import get_current_user, require_active_user, require_admin_user
 from fastapi.middleware.cors import CORSMiddleware
+from typing import List
 import os
 
 app = FastAPI(title="Stockly Backend API")
@@ -31,12 +32,19 @@ async def startup_event():
         except Exception:
             pass # Column already exists
 
-@app.get("/api/watchlist", response_model=list[TickerResponse])
-async def get_tickers(user_info: dict = Depends(verify_google_token), db: AsyncSession = Depends(get_db)):
-    user_email = user_info.get("email")
-    if not user_email:
-        raise HTTPException(status_code=400, detail="Invalid user info")
+@app.get("/api/me")
+async def get_me(user: User = Depends(get_current_user)):
+    """Return the current user's profile, including their status and role."""
+    return {
+        "email": user.email,
+        "name": user.name,
+        "role": user.role,
+        "status": user.status,
+        "group_name": user.group_name
+    }
 
+@app.get("/api/watchlist", response_model=list[TickerResponse])
+async def get_tickers(user: User = Depends(require_active_user), db: AsyncSession = Depends(get_db)):
     query = f"""
         SELECT 
             t.ticker, 
@@ -59,7 +67,7 @@ async def get_tickers(user_info: dict = Depends(verify_google_token), db: AsyncS
         WHERE t.added_by = :email
     """
     
-    result = await db.execute(text(query), {"email": user_email})
+    result = await db.execute(text(query), {"email": user.email})
     rows = result.mappings().all()
     
     response = []
@@ -77,33 +85,25 @@ async def get_tickers(user_info: dict = Depends(verify_google_token), db: AsyncS
     return response
 
 @app.post("/api/watchlist", response_model=TickerResponse)
-async def add_ticker(ticker_in: TickerCreate, user_info: dict = Depends(verify_google_token), db: AsyncSession = Depends(get_db)):
-    user_email = user_info.get("email")
-    if not user_email:
-        raise HTTPException(status_code=400, detail="Invalid user info")
-
+async def add_ticker(ticker_in: TickerCreate, user: User = Depends(require_active_user), db: AsyncSession = Depends(get_db)):
     ticker_str = ticker_in.ticker.upper().strip()
     
-    stmt = select(TrackedTicker).where(TrackedTicker.ticker == ticker_str, TrackedTicker.added_by == user_email)
+    stmt = select(TrackedTicker).where(TrackedTicker.ticker == ticker_str, TrackedTicker.added_by == user.email)
     result = await db.execute(stmt)
     existing_ticker = result.scalar_one_or_none()
     
     if existing_ticker:
         raise HTTPException(status_code=400, detail="Ticker already tracked")
 
-    new_ticker = TrackedTicker(ticker=ticker_str, added_by=user_email)
+    new_ticker = TrackedTicker(ticker=ticker_str, added_by=user.email)
     db.add(new_ticker)
     await db.commit()
     
-    return TickerResponse(ticker=ticker_str, added_by=user_email)
+    return TickerResponse(ticker=ticker_str, added_by=user.email)
 
 @app.delete("/api/watchlist/{ticker}")
-async def remove_ticker(ticker: str, user_info: dict = Depends(verify_google_token), db: AsyncSession = Depends(get_db)):
-    user_email = user_info.get("email")
-    if not user_email:
-        raise HTTPException(status_code=400, detail="Invalid user info")
-
-    stmt = select(TrackedTicker).where(TrackedTicker.ticker == ticker.upper(), TrackedTicker.added_by == user_email)
+async def remove_ticker(ticker: str, user: User = Depends(require_active_user), db: AsyncSession = Depends(get_db)):
+    stmt = select(TrackedTicker).where(TrackedTicker.ticker == ticker.upper(), TrackedTicker.added_by == user.email)
     result = await db.execute(stmt)
     existing = result.scalar_one_or_none()
     if not existing:
@@ -114,15 +114,9 @@ async def remove_ticker(ticker: str, user_info: dict = Depends(verify_google_tok
     return {"detail": "Ticker removed"}
 
 @app.get("/api/market-sentiment")
-async def get_market_sentiment(user_info: dict = Depends(verify_google_token), db: AsyncSession = Depends(get_db)):
+async def get_market_sentiment(user: User = Depends(require_active_user), db: AsyncSession = Depends(get_db)):
     """Returns the latest sentiment for the top 10 most-recently analyzed tickers (general market view)."""
-    user_email = user_info.get("email")
-    if not user_email:
-        raise HTTPException(status_code=400, detail="Invalid user info")
-
     # Exclude any ticker that the CURRENT user is tracking.
-    # We want them to see the general market feed (where user_email IS NULL)
-    # MINUS the tickers they already have in their personal watchlist.
     query = """
         SELECT DISTINCT ON (ticker)
             ticker,
@@ -138,7 +132,7 @@ async def get_market_sentiment(user_info: dict = Depends(verify_google_token), d
         ORDER BY ticker, created_at DESC
         LIMIT 10
     """
-    result = await db.execute(text(query), {"user_email": user_email})
+    result = await db.execute(text(query), {"user_email": user.email})
     rows = result.mappings().all()
     return [
         {
@@ -151,3 +145,61 @@ async def get_market_sentiment(user_info: dict = Depends(verify_google_token), d
         for row in rows
     ]
 
+# --- Admin Routes ---
+
+@app.get("/api/admin/users")
+async def get_all_users(admin: User = Depends(require_admin_user), db: AsyncSession = Depends(get_db)):
+    stmt = select(User).order_by(User.created_at.desc())
+    result = await db.execute(stmt)
+    users = result.scalars().all()
+    return [
+        {
+            "id": u.id,
+            "email": u.email,
+            "name": u.name,
+            "role": u.role,
+            "status": u.status,
+            "group_name": u.group_name,
+            "created_at": u.created_at.isoformat() if u.created_at else None
+        } for u in users
+    ]
+
+from fastapi import BackgroundTasks
+from app.email_utils import send_approval_email
+
+@app.put("/api/admin/users/{user_id}/approve")
+async def approve_user(user_id: int, background_tasks: BackgroundTasks, admin: User = Depends(require_admin_user), db: AsyncSession = Depends(get_db)):
+    stmt = select(User).where(User.id == user_id)
+    result = await db.execute(stmt)
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+        
+    user.status = "active"
+    await db.commit()
+    
+    # Queue the approval email to be sent asynchronously
+    background_tasks.add_task(send_approval_email, user.email, user.name)
+    
+    return {"detail": "User approved successfully"}
+
+from pydantic import BaseModel
+class UserUpdate(BaseModel):
+    role: str = None
+    group_name: str = None
+
+@app.put("/api/admin/users/{user_id}")
+async def update_user(user_id: int, update_data: UserUpdate, admin: User = Depends(require_admin_user), db: AsyncSession = Depends(get_db)):
+    stmt = select(User).where(User.id == user_id)
+    result = await db.execute(stmt)
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+        
+    if update_data.role is not None:
+        user.role = update_data.role
+    if update_data.group_name is not None:
+        user.group_name = update_data.group_name
+        
+    await db.commit()
+    return {"detail": "User updated successfully"}

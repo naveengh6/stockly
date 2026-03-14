@@ -24,3 +24,13 @@ class StockSentiment(Base):
     confidence = Column(Numeric(4, 3), nullable=False)
     reasoning = Column(String, nullable=False)
     created_at = Column(DateTime, server_default=text('CURRENT_TIMESTAMP'))
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(BigInteger, primary_key=True, index=True)
+    email = Column(String(255), unique=True, nullable=False, index=True)
+    name = Column(String(255), nullable=True)
+    role = Column(String(50), server_default=text("'user'"), nullable=False)
+    status = Column(String(50), server_default=text("'pending'"), nullable=False)
+    group_name = Column(String(255), nullable=True)
+    created_at = Column(DateTime, server_default=text('CURRENT_TIMESTAMP'))
